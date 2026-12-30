@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
@@ -25,31 +26,59 @@ var heldMetricsReader = sync.OnceValue(func() *sdkmetric.ManualReader {
 	return r
 })
 
-// collectUploadFramesHeld reads the counter for zstd, the codec these tests use.
-func collectUploadFramesHeld(ctx context.Context) (int64, error) {
+// eachMetric collects once and calls fn with the data of every instrument of
+// the given name. A counter and a histogram can share one name.
+func eachMetric(ctx context.Context, name string, fn func(metricdata.Aggregation) error) error {
 	var rm metricdata.ResourceMetrics
 	if err := heldMetricsReader().Collect(ctx, &rm); err != nil {
-		return 0, err
+		return err
 	}
 
 	for _, sm := range rm.ScopeMetrics {
 		for _, m := range sm.Metrics {
-			if m.Name != "orchestrator.storage.upload.frames.held" {
+			if m.Name != name {
 				continue
 			}
-			sum, ok := m.Data.(metricdata.Sum[int64])
-			if !ok {
-				return 0, fmt.Errorf("unexpected data type %T", m.Data)
-			}
-			for _, dp := range sum.DataPoints {
-				if v, _ := dp.Attributes.Value(AttrCodec); v.AsString() == CompressionZstd.String() {
-					return dp.Value, nil
-				}
+			if err := fn(m.Data); err != nil {
+				return err
 			}
 		}
 	}
 
-	return 0, nil
+	return nil
+}
+
+// hasAttrs reports whether set carries every one of want's attributes.
+func hasAttrs(set attribute.Set, want []attribute.KeyValue) bool {
+	for _, kv := range want {
+		if v, ok := set.Value(kv.Key); !ok || v != kv.Value {
+			return false
+		}
+	}
+
+	return true
+}
+
+// collectUploadFramesHeld reads the counter for zstd, the codec these tests use.
+func collectUploadFramesHeld(ctx context.Context) (int64, error) {
+	var held int64
+	err := eachMetric(ctx, "orchestrator.storage.upload.frames.held", func(data metricdata.Aggregation) error {
+		sum, ok := data.(metricdata.Sum[int64])
+		if !ok {
+			return fmt.Errorf("unexpected data type %T", data)
+		}
+		for _, dp := range sum.DataPoints {
+			if v, _ := dp.Attributes.Value(AttrCodec); v.AsString() == CompressionZstd.String() {
+				held = dp.Value
+
+				break
+			}
+		}
+
+		return nil
+	})
+
+	return held, err
 }
 
 func uploadFramesHeldValue(t *testing.T) int64 {

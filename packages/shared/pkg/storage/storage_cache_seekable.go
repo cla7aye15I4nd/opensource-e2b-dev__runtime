@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -118,7 +119,7 @@ func (c *cachedSeekable) uncompressedChunkWriteback(chunkPath string, off, expec
 			return
 		}
 
-		c.goCtx(ctx, func(ctx context.Context) {
+		c.goReadWriteback(ctx, captured, func(ctx context.Context) {
 			ctx, span := c.tracer.Start(ctx, "write range reader chunk back to cache")
 			defer span.End()
 
@@ -126,7 +127,7 @@ func (c *cachedSeekable) uncompressedChunkWriteback(chunkPath string, off, expec
 			err := c.writeToCache(ctx, off, chunkPath, captured)
 			recordWriteback(ctx, time.Since(start), int64(len(captured)), c.objType, src, CompressionNone, TriggerRead, err)
 
-			if err != nil && !errors.Is(err, lock.ErrLockAlreadyHeld) {
+			if isWritebackFailure(err) {
 				recordError(span, err)
 				logger.L().Warn(ctx, "failed to write chunk back to cache", zap.Error(err))
 			}
@@ -246,8 +247,8 @@ func (c *cachedSeekable) frameSink(ctx context.Context, ct CompressionType) Fram
 			start := time.Now()
 			err := c.writeToCache(ctx, cOffset, framePath, data)
 			recordWriteback(ctx, time.Since(start), int64(len(data)), c.objType, SourceFS, ct, TriggerWrite, err)
-			// ErrLockAlreadyHeld is normal dedup, not a write failure.
-			if err != nil && !errors.Is(err, lock.ErrLockAlreadyHeld) {
+			// Losing to another writer is normal dedup, not a write failure.
+			if isWritebackFailure(err) {
 				logger.L().Warn(ctx, "failed to write frame back to cache", zap.Error(err))
 			}
 		})
@@ -259,6 +260,16 @@ func (c *cachedSeekable) frameSink(ctx context.Context, ct CompressionType) Fram
 func (c *cachedSeekable) goCtx(ctx context.Context, fn func(context.Context)) {
 	c.wg.Go(func() {
 		fn(context.WithoutCancel(ctx))
+	})
+}
+
+// goReadWriteback is goCtx for a read-miss writeback of buf: it is counted as
+// pending from here, before its goroutine is scheduled, until fn returns.
+func (c *cachedSeekable) goReadWriteback(ctx context.Context, buf []byte, fn func(context.Context)) {
+	done := beginPendingWriteback(c.objType, buf)
+	c.goCtx(ctx, func(ctx context.Context) {
+		defer done()
+		fn(ctx)
 	})
 }
 
@@ -333,6 +344,13 @@ func (c *cachedSeekable) writeToCache(ctx context.Context, offset int64, finalPa
 	}
 
 	if err := utils.RenameOrDeleteFile(ctx, tempPath, finalPath); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			// Callers count this as a lost link and do not warn. The path is
+			// logged because a file that sits under the final name and cannot
+			// be read ends every writeback of its chunk here too.
+			logger.L().Debug(ctx, "cache file already exists, keeping it", zap.String("path", finalPath))
+		}
+
 		return fmt.Errorf("failed to rename temp file: %w", err)
 	}
 	c.index.touch()

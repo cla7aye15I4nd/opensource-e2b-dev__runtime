@@ -2,7 +2,6 @@ package storage
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -10,7 +9,6 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
-	"github.com/e2b-dev/infra/packages/shared/pkg/storage/lock"
 )
 
 // openReaderCompressed handles the compressed cache path for OpenRangeReader.
@@ -124,7 +122,7 @@ func (c *cachedSeekable) writeFrameBack(ctx context.Context, framePath string, o
 		return
 	}
 
-	c.goCtx(ctx, func(ctx context.Context) {
+	c.goReadWriteback(ctx, frame, func(ctx context.Context) {
 		ctx, span := c.tracer.Start(ctx, "write compressed frame back to cache")
 		defer span.End()
 
@@ -132,7 +130,7 @@ func (c *cachedSeekable) writeFrameBack(ctx context.Context, framePath string, o
 		err := c.writeToCache(ctx, offset, framePath, frame)
 		recordWriteback(ctx, time.Since(start), int64(len(frame)), c.objType, src, codec, TriggerRead, err)
 
-		if err != nil && !errors.Is(err, lock.ErrLockAlreadyHeld) {
+		if isWritebackFailure(err) {
 			recordError(span, err)
 			logger.L().Warn(ctx, "failed to write frame back to cache", zap.Error(err))
 		}

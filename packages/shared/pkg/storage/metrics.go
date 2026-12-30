@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -45,6 +46,9 @@ const (
 	// OutcomeContended is a writeback skipped because another goroutine held the
 	// NFS chunk lock — normal cache dedup, nothing written.
 	OutcomeContended = "contended"
+	// OutcomeLostLink is a writeback whose link found the chunk's final name
+	// already there: another writer of the same chunk was first.
+	OutcomeLostLink = "lost_link"
 )
 
 // Source identifies the backend that served a read.
@@ -102,6 +106,29 @@ func Outcome(err error) string {
 		return OutcomeContended
 	default:
 		return OutcomeErrIO
+	}
+}
+
+// writebackOutcome is Outcome for a cache write. It adds the end only a
+// writeback has: a link that found the final name taken, which is another
+// writer winning and not an I/O error.
+func writebackOutcome(err error) string {
+	if errors.Is(err, fs.ErrExist) {
+		return OutcomeLostLink
+	}
+
+	return Outcome(err)
+}
+
+// isWritebackFailure reports whether a cache write ended in an error worth
+// reporting. Losing to another writer of the same chunk, at the lock or at the
+// link, is a normal end.
+func isWritebackFailure(err error) bool {
+	switch writebackOutcome(err) {
+	case OutcomeOK, OutcomeContended, OutcomeLostLink:
+		return false
+	default:
+		return true
 	}
 }
 
@@ -209,11 +236,40 @@ var (
 	)
 
 	// writeback covers every NFS cache write: a read-miss fill (trigger=read) or
-	// a build/store write-through (trigger=write). A dedup skip is outcome=contended.
+	// a build/store write-through (trigger=write). A dedup skip is
+	// outcome=contended at the lock and outcome=lost_link at the link. Its
+	// duration and its error share are read over all outcomes, so a write given
+	// up before any file operation is kept out of it and counted apart.
 	writeback = utils.Must(telemetry.NewFloatTimerFactory(meter,
 		"orchestrator.writeback",
 		"NFS cache write wall",
 		"Bytes written to NFS",
+	))
+	writebackDropped = utils.Must(meter.Int64Counter(
+		"orchestrator.writeback.dropped",
+		metric.WithDescription("Read-miss writebacks given up before any file operation"),
+		metric.WithUnit("{writeback}"),
+	))
+
+	_ = utils.Must(meter.Int64ObservableGauge(
+		"orchestrator.writeback.pending",
+		metric.WithDescription("Read-miss writebacks that have started and not yet finished"),
+		metric.WithUnit("{writeback}"),
+		metric.WithInt64Callback(func(_ context.Context, observer metric.Int64Observer) error {
+			observePendingWritebacks(observer, &pendingWritebacks, func(p *pendingWriteback) int64 { return p.count.Load() })
+
+			return nil
+		}),
+	))
+	_ = utils.Must(meter.Int64ObservableGauge(
+		"orchestrator.writeback.pending.size",
+		metric.WithDescription("Memory held by the buffers of pending read-miss writebacks, by allocated capacity"),
+		metric.WithUnit("By"),
+		metric.WithInt64Callback(func(_ context.Context, observer metric.Int64Observer) error {
+			observePendingWritebacks(observer, &pendingWritebacks, func(p *pendingWriteback) int64 { return p.bytes.Load() })
+
+			return nil
+		}),
 	))
 
 	// Size() transfers nothing, so duration + count only (no bytes counter).
@@ -277,9 +333,10 @@ func RecordPipelineEfficiency(ctx context.Context, ratio float64, attrs metric.M
 // recordWriteback emits orchestrator.writeback. src is the byte origin (the
 // read's fetch source, or fs for a build write-through); the write itself always
 // targets NFS. trigger is TriggerRead/TriggerWrite. A contended skip wrote
-// nothing, so its byte count is zeroed.
+// nothing, so its byte count is zeroed; a lost link keeps the bytes of the temp
+// file it wrote.
 func recordWriteback(ctx context.Context, dur time.Duration, bytes int64, ot SeekableObjectType, src Source, ct CompressionType, trigger string, err error) {
-	outcome := Outcome(err)
+	outcome := writebackOutcome(err)
 	if outcome == OutcomeContended {
 		bytes = 0
 	}
@@ -290,6 +347,68 @@ func recordWriteback(ctx context.Context, dur time.Duration, bytes int64, ot See
 		attribute.String(AttrOutcome, outcome),
 		attribute.String(AttrTrigger, trigger),
 	))
+}
+
+// recordWritebackDropped counts a read-miss writeback that was given up before
+// any file operation. It adds nothing to orchestrator.writeback and carries
+// that record's attributes, less the outcome.
+func recordWritebackDropped(ctx context.Context, ot SeekableObjectType, src Source, ct CompressionType) {
+	writebackDropped.Add(ctx, 1, metric.WithAttributes(
+		attribute.String(AttrFileType, ot.String()),
+		attribute.String(AttrSource, src.String()),
+		attribute.String(AttrCodec, ct.String()),
+		attribute.String(AttrTrigger, TriggerRead),
+	))
+}
+
+// pendingWritebacks counts, per file type, the read-miss writebacks of this
+// process that hold a captured buffer: from the close of the read that missed
+// until the write has finished, failed or been given up. Nothing bounds it by
+// itself.
+var pendingWritebacks [numSeekableObjectTypes]pendingWriteback
+
+type pendingWriteback struct {
+	count atomic.Int64
+	bytes atomic.Int64
+	// used is set by the first writeback of the file type. Until then the
+	// gauges report nothing for it, so a process that never writes back
+	// exports no constant zero.
+	used atomic.Bool
+}
+
+var pendingWritebackAttrs = func() (attrs [numSeekableObjectTypes]metric.MeasurementOption) {
+	for ot := range numSeekableObjectTypes {
+		attrs[ot] = metric.WithAttributeSet(attribute.NewSet(attribute.String(AttrFileType, ot.String())))
+	}
+
+	return attrs
+}()
+
+// observePendingWritebacks reports value for every file type of pending that
+// has had a read-miss writeback, zero included once its writebacks have
+// finished.
+func observePendingWritebacks(observer metric.Int64Observer, pending *[numSeekableObjectTypes]pendingWriteback, value func(*pendingWriteback) int64) {
+	for ot := range pending {
+		if p := &pending[ot]; p.used.Load() {
+			observer.Observe(value(p), pendingWritebackAttrs[ot])
+		}
+	}
+}
+
+// beginPendingWriteback counts one read-miss writeback holding buf and returns
+// the function that takes it out again, to be called exactly once.
+func beginPendingWriteback(ot SeekableObjectType, buf []byte) (done func()) {
+	ot, _, _ = safeAttrIdx(ot, UnknownSource, CompressionNone)
+	held := int64(cap(buf))
+	p := &pendingWritebacks[ot]
+	p.used.Store(true)
+	p.count.Add(1)
+	p.bytes.Add(held)
+
+	return func() {
+		p.count.Add(-1)
+		p.bytes.Add(-held)
+	}
 }
 
 func RecordReadSize(ctx context.Context, dur time.Duration, ot SeekableObjectType, src Source, err error) {
