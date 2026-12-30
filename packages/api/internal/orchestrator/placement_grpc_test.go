@@ -109,13 +109,19 @@ func (p placementTeams) GetTeamByID(_ context.Context, teamID uuid.UUID) (*teamt
 // two local nodes on the same CPU, and the service authorizing one caller.
 func localPlacementHarness(t *testing.T) (*placementHarness, *SandboxPlacementService) {
 	t.Helper()
+
+	return placementWithStorage(t, func(s sandbox.Storage) sandbox.Storage { return s })
+}
+
+func placementWithStorage(t *testing.T, wrap func(sandbox.Storage) sandbox.Storage) (*placementHarness, *SandboxPlacementService) {
+	t.Helper()
 	ctx := t.Context()
 	redisClient := redisutils.SetupInstance(t)
 	storage, err := sandboxredis.NewStorage(redisClient, noop.NewMeterProvider())
 	require.NoError(t, err)
 	go storage.Start(ctx)
 	t.Cleanup(func() { storage.Close(context.WithoutCancel(ctx)) })
-	store := sandbox.NewStore(storage, redisreservations.NewReservationStorage(redisClient, storage.Notifier()), sandbox.Callbacks{})
+	store := sandbox.NewStore(wrap(storage), redisreservations.NewReservationStorage(redisClient, storage.Notifier()), sandbox.Callbacks{})
 	flagSource := ldtestdata.DataSource()
 	flags, err := featureflags.NewClientWithDatasource(flagSource)
 	require.NoError(t, err)
@@ -357,6 +363,47 @@ func TestPlacementEndAfterTheHoldLapsed(t *testing.T) {
 	_, err = client.ResolveExecutionHold(ctx, resolveRequest(hold, placementpb.ResolutionAction_RESOLUTION_ACTION_END, ""))
 	require.Equal(t, codes.FailedPrecondition, status.Code(err), "a later operation moved the execution")
 	assert.Equal(t, h.target.ID, h.get(t, moved).NodeID, "the record stays on the target")
+	assert.Equal(t, 1, h.stops.stoppedCount())
+}
+
+type lostRemovalLock struct{ sandbox.Storage }
+
+func (lostRemovalLock) Remove(context.Context, uuid.UUID, string, string) error {
+	return sandbox.ErrLockLost
+}
+
+func TestPlacementEndRequiresRecordRemoval(t *testing.T) {
+	t.Parallel()
+	var underlying sandbox.Storage
+	h, service := placementWithStorage(t, func(s sandbox.Storage) sandbox.Storage {
+		underlying = s
+
+		return lostRemovalLock{s}
+	})
+	h.source.SetSandboxClient(&placementWorkerClient{})
+	sbx := h.running(t)
+	end := resolveRequest(h.lapsedHold(t, sbx), placementpb.ResolutionAction_RESOLUTION_ACTION_END, "")
+	client := placementClient(t, service, mtls.Peer{ID: placementCaller, ChainVerified: true}, nil)
+
+	_, err := client.ResolveExecutionHold(t.Context(), end)
+	assert.Equal(t, codes.Unavailable, status.Code(err))
+	require.Equal(t, sandbox.StateKilling, h.get(t, sbx).State)
+	_, err = client.ResolveExecutionHold(t.Context(), end)
+	require.Equal(t, codes.Unavailable, status.Code(err), "the same execution is still being removed")
+	require.Equal(t, sandbox.StateKilling, h.get(t, sbx).State)
+
+	wrong := executionHoldOf(sbx)
+	wrong.SetExpectedSourceNodeId(h.target.ID)
+	_, err = client.ResolveExecutionHold(t.Context(), resolveRequest(wrong, placementpb.ResolutionAction_RESOLUTION_ACTION_END, ""))
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	wrong = executionHoldOf(sbx)
+	wrong.SetExecutionId(uuid.NewString())
+	_, err = client.ResolveExecutionHold(t.Context(), resolveRequest(wrong, placementpb.ResolutionAction_RESOLUTION_ACTION_END, ""))
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+
+	require.NoError(t, underlying.Remove(t.Context(), sbx.TeamID, sbx.SandboxID, sbx.ExecutionID))
+	_, err = client.ResolveExecutionHold(t.Context(), end)
+	require.NoError(t, err)
 	assert.Equal(t, 1, h.stops.stoppedCount())
 }
 

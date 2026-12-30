@@ -336,15 +336,36 @@ func (o *Orchestrator) endLapsedHold(ctx context.Context, hold sandbox.Hold) err
 	if err != nil {
 		return fmt.Errorf("read the record: %w", err)
 	}
+	// A previous END may have stopped the guest but lost the removal lock.
+	// Let the coordinator retry until eviction without sending another kill.
+	if record.State == sandbox.StateKilling && record.ExecutionID == hold.ExecutionID && record.NodeID == hold.SourceNodeID {
+		return errors.New("the ended execution is still being removed")
+	}
 	if record.State != sandbox.StateRunning || record.ExecutionID != hold.ExecutionID || record.NodeID != hold.SourceNodeID {
 		return fmt.Errorf("the record is %s on node %q, not the held execution on its source: %w", record.State, record.NodeID, sandbox.ErrNotHeld)
 	}
 
-	return o.RemoveSandbox(ctx, hold.TeamID, hold.SandboxID, sandbox.RemoveOpts{
+	if err := o.RemoveSandbox(ctx, hold.TeamID, hold.SandboxID, sandbox.RemoveOpts{
 		Action:            sandbox.StateActionKill,
 		Reason:            sandbox.KillReasonEndedOnNode,
 		ExpectExecutionID: hold.ExecutionID,
-	})
+	}); err != nil {
+		return err
+	}
+
+	// Ordinary kill removes the record on a best-effort basis. END must
+	// confirm removal before the coordinator can acknowledge the source.
+	record, err = o.sandboxStore.Get(ctx, hold.TeamID, hold.SandboxID)
+	switch {
+	case errors.Is(err, sandbox.ErrNotFound):
+		return nil
+	case err != nil:
+		return fmt.Errorf("verify execution removal: %w", err)
+	case record.ExecutionID == hold.ExecutionID:
+		return errors.New("the ended execution is still recorded")
+	default:
+		return nil
+	}
 }
 
 func executionHold(ref *placementpb.ExecutionHold) (sandbox.Hold, error) {
